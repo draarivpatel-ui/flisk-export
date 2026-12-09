@@ -1,8 +1,15 @@
 /**
- * `flisk-export render|wrangler`: writes a deploy file from service.json and stops there. It never deploys, never
+ * `flisk-export render|wrangler|vercel|netlify|compose`: writes a deploy file from service.json and stops there. It never deploys, never
  * creates DNS records and never calls a cloud API. The Flisk CLI runs it as `flisk export` at a pinned version.
  */
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { Command, CommanderError } from "commander";
 import { buildCompose, composeProjectNames } from "./compose.js";
@@ -16,12 +23,17 @@ import {
 import { ExportError } from "./errors.js";
 import {
   assertExportable,
+  buildNetlifyFiles,
   buildRenderBlueprint,
+  buildVercelFiles,
   buildWranglerToml,
   EXPORTABLE_TYPES,
   isExportable,
+  NETLIFY_VITE_CONFIG,
   skippedEnvNames,
   skippedResourceAdvice,
+  VERCEL_VITE_CONFIG,
+  vercelEnvNames,
 } from "./generate.js";
 
 export const NOTHING_DEPLOYED =
@@ -39,28 +51,44 @@ interface EmitOptions {
   force?: boolean;
 }
 
-function emit(io: Io, filePath: string, content: string, options: EmitOptions): void {
+/**
+ * Checks one target without touching it and returns the step that writes it. A command with two files plans both
+ * first, so a refusal leaves neither written.
+ */
+function plan(io: Io, filePath: string, content: string, options: EmitOptions): () => void {
   const shown = relative(realDir(io.cwd), filePath) || filePath;
   if (options.dryRun) {
-    io.out(`Dry run - would write ${shown} (nothing written, nothing deployed):\n\n`);
-    io.out(content);
-    return;
+    return () => {
+      io.out(`Dry run - would write ${shown} (nothing written, nothing deployed):\n\n`);
+      io.out(content);
+    };
+  }
+  // A file that already holds exactly this content is not hand-edited: a re-run on an unchanged project is a no-op.
+  if (existsSync(filePath) && !options.force && readFileSync(filePath, "utf-8") === content) {
+    return () => io.out(`${shown} is already up to date.\n${NOTHING_DEPLOYED}\n`);
+  }
+  // lstat, so a link whose target does not exist yet is caught too.
+  if (lstatSync(filePath, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    throw new ExportError(`${shown} is a symbolic link, so nothing was written through it`, [
+      "Remove the link, or pass --out <dir> to write somewhere else",
+    ]);
   }
   if (existsSync(filePath) && !options.force) {
-    // A file that already holds exactly this content is not hand-edited: a re-run on an unchanged project is a no-op.
-    if (readFileSync(filePath, "utf-8") === content) {
-      io.out(`${shown} is already up to date.\n${NOTHING_DEPLOYED}\n`);
-      return;
-    }
     throw new ExportError(`${shown} already exists and was left unchanged`, [
       "Pass --force to replace it",
       "Pass --dry-run to see what would be written",
       "Pass --out <dir> to write it somewhere else",
     ]);
   }
-  mkdirSync(dirname(filePath), { recursive: true });
-  writeFileSync(filePath, content, "utf-8");
-  io.out(`Wrote ${shown}.\n${NOTHING_DEPLOYED}\n`);
+  return () => {
+    mkdirSync(dirname(filePath), { recursive: true });
+    writeFileSync(filePath, content, "utf-8");
+    io.out(`Wrote ${shown}.\n${NOTHING_DEPLOYED}\n`);
+  };
+}
+
+function emit(io: Io, filePath: string, content: string, options: EmitOptions): void {
+  plan(io, filePath, content, options)();
 }
 
 /** `dir` with its nearest existing ancestor resolved through links, so it compares with the resource paths. */
@@ -96,7 +124,9 @@ function program(io: Io): Command {
     discoverResources(projectRoot, (message) => io.err(`Warning: ${message}\n`));
 
   const cli = new Command("flisk-export")
-    .description("Write deploy files (render.yaml, wrangler.toml) from service.json; never deploys")
+    .description(
+      "Write deploy files (render.yaml, wrangler.toml, vercel.json, netlify.toml, docker-compose.yml) from service.json; never deploys",
+    )
     .exitOverride()
     .configureOutput({ writeOut: io.out, writeErr: io.err });
 
@@ -133,7 +163,12 @@ function program(io: Io): Command {
           ]);
         }
       }
-      const content = buildRenderBlueprint(repoRoot, resources, all);
+      const content = buildRenderBlueprint(
+        repoRoot,
+        resources,
+        { warn: (message) => io.err(`Warning: ${message}\n`) },
+        all,
+      );
       warnSkippedEnv(io, resources);
       const outDir = options.out ? realDir(resolve(io.cwd, options.out)) : repoRoot;
       emit(io, join(outDir, "render.yaml"), content, options);
@@ -201,6 +236,75 @@ function program(io: Io): Command {
         emit(io, join(outDir, "wrangler.toml"), content, options);
       },
     );
+
+  // The two static hosts differ only in their names and the file they read.
+  const hosts = [
+    {
+      command: "vercel",
+      host: "Vercel",
+      file: "vercel.json",
+      viteFile: VERCEL_VITE_CONFIG,
+      rootName: "Root Directory",
+      rootSetting: "Vercel project Root Directory",
+      build: (repoRoot: string, resource: Resource, warn: (message: string) => void) => {
+        const files = buildVercelFiles(repoRoot, resource, { warn });
+        return { content: files.vercelJson, viteConfig: files.viteConfig };
+      },
+    },
+    {
+      command: "netlify",
+      host: "Netlify",
+      file: "netlify.toml",
+      viteFile: NETLIFY_VITE_CONFIG,
+      rootName: "base directory",
+      rootSetting: "Netlify base directory",
+      build: (repoRoot: string, resource: Resource, warn: (message: string) => void) => {
+        const files = buildNetlifyFiles(repoRoot, resource, { warn });
+        return { content: files.netlifyToml, viteConfig: files.viteConfig };
+      },
+    },
+  ];
+  for (const { command, host, file, viteFile, rootName, rootSetting, build } of hosts) {
+    cli
+      .command(command)
+      .description(`Write a ${file} for one frontend resource from service.json; never deploys`)
+      .argument("[dir]", "The Flisk project (default: the current directory)")
+      .requiredOption("--resource <name>", "The frontend resource to export")
+      .option(
+        "--out <dir>",
+        `Directory to write ${file} in (default: the resource directory, which you set as the ${host} ${rootName})`,
+      )
+      .option("--dry-run", "Print the files instead of writing them", false)
+      .option("--force", `Replace an existing ${file} and ${viteFile}`, false)
+      .action((dir: string | undefined, options: EmitOptions & { resource: string }) => {
+        const projectRoot = root(dir);
+        const resource = findResource(discover(projectRoot), options.resource);
+        const repoRoot = findRepoRoot(projectRoot);
+        const { content, viteConfig } = build(repoRoot, resource, (message) =>
+          io.err(`Warning: ${message}\n`),
+        );
+        warnSkippedEnv(io, [resource]);
+        const outDir = options.out ? realDir(resolve(io.cwd, options.out)) : resource.path;
+        const writes = [plan(io, join(outDir, file), content, options)];
+        if (viteConfig !== undefined) {
+          // Always in the resource directory: --out moves the host file only, and the build runs in that directory.
+          writes.push(plan(io, join(resource.path, viteFile), viteConfig, options));
+        }
+        for (const write of writes) write();
+        if (outDir !== resource.path) {
+          io.err(
+            `Warning: ${host} reads ${file} from the ${rootName} only; copy this file there.\n`,
+          );
+        }
+        const names = vercelEnvNames(resource);
+        if (names.length > 0) {
+          io.err(
+            `Set these environment variables in the ${host} project (names only; ${file} does not hold them): ${names.join(", ")}\n`,
+          );
+        }
+        io.err(`Set the ${rootSetting} to: ${relative(repoRoot, resource.path) || "."}\n`);
+      });
+  }
 
   for (const sub of cli.commands) {
     sub.exitOverride().configureOutput({ writeOut: io.out, writeErr: io.err });
